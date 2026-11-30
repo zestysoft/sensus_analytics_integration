@@ -1,6 +1,6 @@
 ---
 name: "Integration Manifest"
-description: "Required manifest.json fields, integration types, and IoT classes"
+description: "The manifest schema, version ownership and validation in this project"
 applyTo: "**/manifest.json"
 paths:
   - "**/manifest.json"
@@ -8,103 +8,14 @@ paths:
 
 # Manifest Instructions
 
-**Applies to:** `custom_components/<your_domain>/manifest.json`
+**Procedure:** `haci-config-flow` (plugin `haci-build`) — load it when adding a discovery matcher, which is configured
+together with the config flow step it starts. The Home Assistant rules for `manifest.json` are `haci.manifest`, which
+loads with this file; what follows is only what this project adds.
 
-## Schema Validation
-
-**Schema:** `/schemas/json/manifest_schema.json`
-
-This schema combines Home Assistant's official manifest requirements with HACS-specific fields. Always validate against this schema.
-
-## Required Fields
-
-```json
-{
-  "domain": "your_domain",
-  "name": "Your Integration Title",
-  "codeowners": ["@your_github_username"],
-  "config_flow": true,
-  "documentation": "https://github.com/your_org/your_repo",
-  "integration_type": "device",
-  "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/your_org/your_repo/issues",
-  "requirements": [],
-  "version": "0.0.0"
-}
-```
-
-## Field Reference
-
-**Core fields:**
-
-- `domain` - Integration identifier (matches directory name)
-- `name` - Display name in Home Assistant
-- `version` - Required for HACS. Any version AwesomeVersion recognises works (SemVer, CalVer); this project uses
-  SemVer, and `script/version` owns the field.
-- `documentation` - Link to documentation
-- `issue_tracker` - Link to GitHub issues (required for HACS)
-- `codeowners` - GitHub usernames for notifications
-
-**Integration behavior:**
-
-- `config_flow` - Boolean, true if integration has UI config
-- `integration_type` - One of: `device`, `hub`, `service`, `helper`. `virtual` can only be provided by Home Assistant
-  Core, and `entity`, `hardware` and `system` are not for integrations like this one. Unset defaults to `hub` — set it
-  explicitly.
-- `iot_class` - Connectivity type (see below)
-- `requirements` - Python package dependencies
-
-**Optional fields:**
-
-- `dependencies` - Integrations loaded before setup. This guarantees the integration is **loaded**, not that its
-  config entries are set up. A custom integration may list both built-in and other custom integrations here.
-- `after_dependencies` - Load after these integrations, without requiring them
-- `loggers` - The logger names the integration's requirements use in their `getLogger` calls, so the user's log-level
-  setting reaches the library too
-- `single_config_entry` - `true` prevents the user adding a second entry. This is the only thing that makes "the one
-  entry" a safe assumption in a service action handler.
-- `quality_scale` - The tier the integration claims. Optional for custom integrations and not shown in the UI.
-- `dhcp`, `zeroconf`, `ssdp`, `usb`, `bluetooth` - Discovery configs. Each protocol has a matcher rule that fails
-  silently when guessed — see
-  [`ha-config-flow/references/discovery-matchers.md`](../skills/ha-config-flow/references/discovery-matchers.md).
-- `homekit`, `mqtt` - Protocol configs
-- `preview_features` - Home Assistant Labs. A real key, but the surrounding process (feedback threads, Core issue
-  templates) is Core-only; a HACS integration just releases a version instead.
-
-**Naming:** if the product exists as both a local and a cloud integration, the cloud one appends "Cloud". The local
-one uses the plain product name — never append "Local".
-
-## IoT Class Values
-
-Choose the most accurate:
-
-- `cloud_polling` - Cloud API with polling
-- `cloud_push` - Cloud API with push updates
-- `local_polling` - Local device with polling
-- `local_push` - Local device with push updates
-- `calculated` - Derived from other entities
-- `assumed_state` - Cannot verify state
-
-## Requirements Format
-
-Use package name with version constraint:
-
-```json
-"requirements": [
-  "some-package==1.2.3"
-]
-```
-
-**Only list what Home Assistant does not already ship.** A custom integration must not repeat a package from Core's
-own `requirements.txt` — `aiohttp`, `voluptuous`, `httpx`, `awesomeversion` and friends are already there, and
-pinning them from here can only conflict with Core.
-
-## Validation
-
-`script/hassfest` is the gate. Home Assistant and HACS also validate on load, and errors appear in the log.
-
-## References
-
-- [Manifest Documentation](https://developers.home-assistant.io/docs/creating_integration_manifest/)
-- [IoT Class](https://developers.home-assistant.io/docs/integration_quality_scale_index#iot-class)
-- [HACS Requirements](https://hacs.xyz/docs/publish/include)
+- Applies to `custom_components/<domain>/manifest.json`.
+- **Schema:** `schemas/json/manifest_schema.json` combines Home Assistant's manifest requirements with the fields the
+  Marketplace requires, and carries the category list. Always validate against it.
+- `version` is SemVer, and `script/version` owns the field — never edit it by hand.
+- The minimum Home Assistant version lives in `hacs.json` → `homeassistant`
+  (`haci-marketplace`).
+- `script/hassfest` is the gate.

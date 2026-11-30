@@ -1,6 +1,7 @@
 {
   // Files and directories excluded from markdownlint validation.
   // Keep in sync with .prettierignore — markdownlint-cli2 does NOT support .markdownlintignore.
+  // A project's own ignores go in .markdownignore, which script/markdown passes to both tools.
   "ignores": [
     // Runtime / generated directories
     "node_modules/**",
