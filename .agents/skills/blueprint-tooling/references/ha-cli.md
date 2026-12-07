@@ -5,7 +5,7 @@ reading a log file and asking a human to click through the UI: entity states, co
 error log, service actions, and config flows are all reachable directly.
 
 The debugging procedure that uses these commands is
-[`ha-coordinator-debug`](../../ha-coordinator-debug/SKILL.md). This file is the command reference.
+`haci-coordinator-debug`. This file is the command reference.
 
 ## Authentication
 
@@ -16,12 +16,12 @@ every start, so there is nothing to set up and nothing to paste.
 `script/ha` reads that file itself. **The token never appears in a command line, in output, or in an agent's context** —
 `script/ha token` prints metadata only.
 
-| Situation                             | What happens                                                                    |
-| ------------------------------------- | ------------------------------------------------------------------------------- |
-| Instance not onboarded yet            | No token. Complete onboarding in the browser, then restart Home Assistant once. |
-| Just after `script/setup/reset`       | Same — the token appears on the **second** `script/develop`.                    |
-| Token expired or revoked              | `script/ha token --rotate` with Home Assistant **stopped**.                     |
-| You do not want a token in this clone | `export HA_DEV_TOKEN=0` in `script/hooks/develop.pre.sh`.                       |
+| Situation                             | What happens                                                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Instance not onboarded yet            | Only with `HA_DEV_USER=0`, which creates no `dev` owner: complete onboarding in the browser, then restart Home Assistant once. |
+| Just after `script/setup/reset`       | The `dev` owner is created again, so the token is there on the first `script/develop`; with `HA_DEV_USER=0`, on the second.    |
+| Token expired or revoked              | `script/ha token --rotate` with Home Assistant **stopped**.                                                                    |
+| You do not want a token in this clone | `export HA_DEV_TOKEN=0` in `script/hooks/develop.pre.sh`.                                                                      |
 
 ## Global options
 
@@ -51,7 +51,7 @@ replaced with `**REDACTED**` wherever they appear as keys.
 ## Inspecting
 
 ```bash
-script/ha status                       # up? since when? which version, which config dir
+script/ha status                       # up? since when? which version, environment and config dir, who started it
 script/ha entries                      # config entry state and failure reason
 script/ha states                       # every entity of this integration
 script/ha states sensor.<id>           # one entity in full, attributes included
@@ -65,6 +65,8 @@ script/ha setup-info                   # setup timing and the manifest
 `config/.ha_run.lock`. That matters because the instance is shared: an `uptime` of seconds when you left it running for
 an hour means the developer restarted it. Use this instead of `ps` or `pgrep` — the lock file stays behind after a
 shutdown with a stale PID, so its mere presence proves nothing, and only the lock is authoritative.
+`environment` and `started_by` come from what `script/develop` recorded when it started the instance: which Home
+Assistant environment (`script/ha-env`) it runs, and whether the developer or an agent started it.
 
 When it is not reachable, `status` still distinguishes the two cases: nothing running at all, or a local instance
 holding the lock but not answering yet because it is still starting.
@@ -73,7 +75,7 @@ holding the lock but not answering yet because it is still starting.
 would show, without opening it.
 
 `script/ha entities` is how to check unique IDs before and after a change — see
-[`ha-breaking-changes`](../../ha-breaking-changes/SKILL.md).
+`haci-breaking-changes`.
 
 ## Diagnostics
 
@@ -194,8 +196,8 @@ sequence, and the full surrounding context of a traceback. Use `config/home-assi
 `config/home-assistant.log.1` for the previous run.
 
 **Never edit `config/.storage/` while Home Assistant is running** — it rewrites each store wholesale from memory on its
-next save, so the edit disappears without a message. The decision table and the per-store save delays are in
-[`ha-coordinator-debug`](../../ha-coordinator-debug/SKILL.md).
+next save, so the edit disappears without a message. The decision table is in
+[`blueprint-dev-instance`](../../blueprint-dev-instance/SKILL.md), the per-store save delays in `haci-coordinator-debug`.
 
 ## Targeting another instance
 
