@@ -14,6 +14,17 @@ memory, so a token injected into a running instance is discarded without a
 trace. This module holds Home Assistant's own `.ha_run.lock` for the whole
 operation, which makes that race impossible in both directions.
 
+A fresh config directory has no account to mint for. Unless `HA_DEV_USER=0`,
+this module then creates the owner the onboarding would, through the same
+calls (`HassAuthProvider.async_add_auth`, `AuthManager.async_create_user`,
+`async_link_user`): user `dev` by default, with a random password written to
+`config/.storage/dev_password`, and marks the onboarding steps done. The
+onboarding's location step is filled from the machine this runs on: its time
+zone (`TZ`, else `/etc/localtime`, else UTC) and the country tzdata assigns that
+zone. Only a zone with a country spares the "country not configured" repair; a
+UTC host, as the dev container is by default, still gets it. A config directory
+that already has any user is never given another one.
+
 Called by `script/setup/seed-auth`, which maps the exit codes below onto the
 project's logging helpers.
 """
@@ -23,19 +34,29 @@ import asyncio
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 import fcntl
+from importlib.resources import files
 import json
 import os
 from pathlib import Path
+import secrets
 import sys
 import tempfile
 from typing import TYPE_CHECKING
 
+from ha_cli.instance import CONFIG_DIR, LOCK_FILE
+
 from homeassistant.auth import auth_manager_from_config
+from homeassistant.auth.const import GROUP_ID_ADMIN
 from homeassistant.auth.models import TOKEN_TYPE_LONG_LIVED_ACCESS_TOKEN
+from homeassistant.auth.providers.homeassistant import HassAuthProvider
+from homeassistant.components.onboarding import STORAGE_KEY as ONBOARDING_KEY, STORAGE_VERSION as ONBOARDING_VERSION
+from homeassistant.components.onboarding.const import STEPS as ONBOARDING_STEPS
 from homeassistant.config_entries import ConfigEntries
 from homeassistant.const import __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er, issue_registry as ir
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -51,12 +72,12 @@ EXIT_HA_RUNNING = 12
 EXIT_REVOKED = 13
 EXIT_NOTHING_TO_REVOKE = 14
 
-CONFIG_DIR = Path("config")
 STORAGE_DIR = CONFIG_DIR / ".storage"
 AUTH_STORE = STORAGE_DIR / "auth"
 TOKEN_FILE = STORAGE_DIR / "dev_access_token"
 META_FILE = STORAGE_DIR / "dev_access_token.json"
-LOCK_FILE = CONFIG_DIR / ".ha_run.lock"
+PASSWORD_FILE = STORAGE_DIR / "dev_password"
+DEFAULT_DEV_USER = "dev"
 
 DEFAULT_CLIENT_NAME = "blueprint-dev-cli"
 DEFAULT_LIFESPAN_DAYS = 30
@@ -146,11 +167,59 @@ async def pick_user(hass: HomeAssistant) -> User | None:
     return None
 
 
-async def run(client_name: str, lifespan_days: int, revoke: bool) -> int:
+def host_time_zone() -> str:
+    """Return the IANA name of this machine's time zone, or UTC when it has none."""
+    candidates = [os.environ.get("TZ", "").removeprefix(":")]
+    localtime = Path("/etc/localtime")
+    if localtime.is_symlink():
+        candidates.append(str(localtime.readlink()).rpartition("zoneinfo/")[2])
+    return next((name for name in candidates if name and dt_util.get_time_zone(name)), "UTC")
+
+
+def country_of(time_zone: str) -> str | None:
+    """Return the ISO 3166 country tzdata's zone.tab assigns to time_zone, if any."""
+    try:
+        try:
+            table = files("tzdata.zoneinfo").joinpath("zone.tab").read_text(encoding="utf-8")
+        except ModuleNotFoundError:
+            table = Path("/usr/share/zoneinfo/zone.tab").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rows = (line.split("\t") for line in table.splitlines() if not line.startswith("#"))
+    return next((row[0] for row in rows if row[2] == time_zone), None)
+
+
+async def create_owner(hass: HomeAssistant, username: str) -> User:
+    """Create the owner account the onboarding's user step would, and mark the onboarding done.
+
+    The password is random and lands only in PASSWORD_FILE: the instance may be reachable from the network.
+    """
+    provider = next(prv for prv in hass.auth.auth_providers if prv.type == "homeassistant")
+    if not isinstance(provider, HassAuthProvider):
+        msg = "Home Assistant's own auth provider is not loaded"
+        raise TypeError(msg)
+    await provider.async_initialize()
+    password = secrets.token_urlsafe(18)
+    await provider.async_add_auth(username, password)
+    user = await hass.auth.async_create_user("Developer", group_ids=[GROUP_ID_ADMIN])
+    await hass.auth.async_link_user(user, await provider.async_get_or_create_credentials({"username": username}))
+    write_private(PASSWORD_FILE, password + "\n")
+    await Store(hass, ONBOARDING_VERSION, ONBOARDING_KEY, private=True).async_save({"done": list(ONBOARDING_STEPS)})
+    await asyncio.gather(hass.config.async_load(), ir.async_load(hass))
+    time_zone = host_time_zone()
+    await hass.config.async_update(time_zone=time_zone, country=country_of(time_zone))
+    return user
+
+
+async def run(client_name: str, lifespan_days: int, revoke: bool, dev_user: str | None) -> int:
     """Mint or revoke the token, then flush the auth store to disk."""
     hass = await load_hass()
     try:
         user = await pick_user(hass)
+        created = None
+        users = await hass.auth.async_get_users()
+        if user is None and not revoke and dev_user and all(other.system_generated for other in users):
+            user = created = await create_owner(hass, dev_user)
         if user is None:
             print("no active administrator account in the auth store")
             return EXIT_NOT_ONBOARDED
@@ -198,6 +267,9 @@ async def run(client_name: str, lifespan_days: int, revoke: bool) -> int:
             + "\n",
         )
         verb = "Rotated" if removed else "Minted"
+        if created is not None:
+            print(f"Created the owner account {dev_user} (password in {PASSWORD_FILE}) and skipped the onboarding")
+            print(f"Set the time zone to {hass.config.time_zone} and the country to {hass.config.country or 'none'}")
         print(f"{verb} development token for {user.name}, valid until {expires_at:%Y-%m-%d %H:%M} UTC")
         return EXIT_MINTED
     finally:
@@ -216,9 +288,12 @@ def main() -> int:
     parser.add_argument("--revoke", action="store_true", help="remove the token and its refresh token")
     args = parser.parse_args()
 
-    if not AUTH_STORE.is_file():
+    dev_user = os.environ.get("HA_DEV_USER", DEFAULT_DEV_USER)
+    dev_user = None if dev_user in {"", "0"} else dev_user
+    if not AUTH_STORE.is_file() and dev_user is None:
         print("Home Assistant is not onboarded yet")
         return EXIT_NOT_ONBOARDED
+    STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
     client_name = os.environ.get("HA_DEV_TOKEN_CLIENT_NAME", DEFAULT_CLIENT_NAME)
     lifespan_days = int(os.environ.get("HA_DEV_TOKEN_DAYS", DEFAULT_LIFESPAN_DAYS))
@@ -231,7 +306,7 @@ def main() -> int:
             print("the development token is still valid")
             return EXIT_STILL_VALID
         try:
-            return asyncio.run(run(client_name, lifespan_days, args.revoke))
+            return asyncio.run(run(client_name, lifespan_days, args.revoke, dev_user))
         except Exception as err:  # noqa: BLE001 — the caller decides how loud this is
             print(f"{type(err).__name__}: {err}")
             return EXIT_ERROR

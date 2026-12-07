@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # script/lint: Format and lint all file types
 #
@@ -37,6 +37,8 @@ echo ""
 "$SCRIPT_DIR/shell"
 echo ""
 "$SCRIPT_DIR/shell-check"
+echo ""
+"$SCRIPT_DIR/decisions"
 echo ""
 "$SCRIPT_DIR/markdown"
 echo ""
