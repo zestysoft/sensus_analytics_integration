@@ -19,6 +19,9 @@ Invoked by script/skills-check; not intended to be run directly.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import functools
+import hashlib
+import json
 from pathlib import Path
 import re
 import sys
@@ -45,6 +48,11 @@ UNCONDITIONAL_INSTRUCTIONS = {"blueprint.commit-message.instructions.md"}
 # template sync. Their synchronized catalogue is the skills README.
 SKILLS_CATALOGUE = SKILLS_DIR / "README.md"
 AGENTS_CATALOGUE = Path("AGENTS.md")
+SYNC_IGNORE = Path(".templatesyncignore")
+SHIPPED_PREFIXES = ("blueprint-", "ha-")
+HACI_PIN_SOURCE = Path(".claude/settings.json")
+HACI_MARKETPLACE = "ha-custom-integration-skills"
+HACI_MARKER = re.compile(r"^<!-- haci-vendor: (\S+) \S+ sha256:([0-9a-f]{16}) .*-->\n", re.MULTILINE)
 
 LINK_PATTERN = re.compile(r"\[[^\]]*\]\((?!https?:|mailto:|#)([^)]+)\)")
 
@@ -163,11 +171,33 @@ def check_identifiers(path: Path, report: Report) -> None:
             report.error(f"{path} contains {identifier!r} — use the {placeholder} placeholder instead")
 
 
+@functools.cache
+def sync_ignored() -> tuple[Path, ...]:
+    """
+    Return the resolved paths .templatesyncignore keeps out of the sync.
+
+    A retired one-time skill is deleted and listed there, and so is any file a project
+    removed on purpose. The synchronized files that link to such a path come back with
+    every template sync, so a link into it is expected, not broken. An entry that still
+    exists, such as docs/ or tests/, is kept by the project, and links into it are checked.
+    """
+    if not SYNC_IGNORE.is_file():
+        return ()
+    entries = (line.strip() for line in SYNC_IGNORE.read_text().splitlines())
+    paths = (Path(entry.removeprefix("./")).resolve() for entry in entries if entry and not entry.startswith("#"))
+    return tuple(path for path in paths if not path.exists())
+
+
+def _sync_ignored(resolved: Path) -> bool:
+    """Whether .templatesyncignore lists the target or a directory above it, and that path is gone."""
+    return any(resolved == entry or entry in resolved.parents for entry in sync_ignored())
+
+
 def check_links(path: Path, report: Report) -> None:
-    """Verify that every relative markdown link resolves to an existing file."""
+    """Verify that every relative markdown link resolves to an existing file or a path kept out of the sync."""
     for target in LINK_PATTERN.findall(path.read_text()):
         resolved = (path.parent / target.split("#", 1)[0]).resolve()
-        if not resolved.exists():
+        if not resolved.exists() and not _sync_ignored(resolved):
             report.error(f"{path} links to a missing file: {target}")
 
 
@@ -354,16 +384,82 @@ def check_catalogue(skill_dirs: list[Path]) -> list[Report]:
     Matching is by link target rather than by table row on purpose: the same skill appears
     as a routing-table row in AGENTS.md, as a "Use when" row in the README, and as prose in
     both, and all three forms are legitimate.
+
+    In an initialised repository the README is replaced by every template sync, so a skill of
+    the project's own — any prefix the blueprint does not ship — may be linked from AGENTS.md,
+    which the project owns, instead.
     """
     expected = {d.name for d in skill_dirs}
+    own_elsewhere: set[str] = set()
+    if not Path("initialize.sh").is_file() and AGENTS_CATALOGUE.is_file():
+        own = {name for name in expected if not name.startswith(SHIPPED_PREFIXES)}
+        own_elsewhere = own & linked_skills(AGENTS_CATALOGUE)
     reports: list[Report] = []
     for path in _required_catalogue_files():
         report = Report(skill=str(path))
         if not path.is_file():
             report.error("catalogue file is missing")
         else:
-            for name in sorted(expected - linked_skills(path)):
+            for name in sorted(expected - linked_skills(path) - own_elsewhere):
                 report.error(f"{name} is not linked from this catalogue — an unlisted skill is never discovered")
+        reports.append(report)
+    return reports
+
+
+def check_project_instructions_routed() -> list[Report]:
+    """
+    Verify that AGENTS.md names every instructions file the project wrote itself.
+
+    Codex and OpenCode load no instructions file on their own; the routing table in
+    AGENTS.md is the only way they find one. The shipped blueprint.* files are listed there
+    already, and script/haci-vendor writes the haci.* files, so only the project's own files are checked.
+    """
+    if not AGENTS_CATALOGUE.is_file():
+        return []
+    rows = [line for line in AGENTS_CATALOGUE.read_text(encoding="utf-8").splitlines() if line.startswith("|")]
+    reports: list[Report] = []
+    for path in sorted(INSTRUCTIONS_DIR.glob("*.instructions.md")):
+        if path.name.startswith(("blueprint.", "haci.")):
+            continue
+        report = Report(skill=str(path))
+        name = path.name.removesuffix(".instructions.md")
+        if not any(f"`{name}`" in row for row in rows):
+            report.error(f"{AGENTS_CATALOGUE} does not name {name} — Codex and OpenCode find it only there")
+        reports.append(report)
+    return reports
+
+
+def check_vendored_rules() -> list[Report]:
+    """
+    Verify that every haci.* instructions file was copied at the tag .claude/settings.json pins, or a release of it.
+
+    For a major tag such as v1, any of its releases passes. Renovate moves the pin without running script/haci-vendor,
+    so without this the rules would silently stay at the old tag. The marker also carries a digest of the text below
+    it, which catches a hand edit and a copy taken from a local checkout instead of the tag. Both stay offline; only
+    script/haci-vendor --check fetches the tag to compare.
+    """
+    reports: list[Report] = []
+    vendored = sorted(INSTRUCTIONS_DIR.glob("haci.*.instructions.md"))
+    if not vendored:
+        return reports
+    try:
+        settings = json.loads(HACI_PIN_SOURCE.read_text(encoding="utf-8"))
+        source = settings["extraKnownMarketplaces"][HACI_MARKETPLACE]["source"]
+        pinned = f"{source['repo']}@{source['ref']}"
+    except OSError, ValueError, KeyError, TypeError:
+        pinned = None
+    for path in vendored:
+        report = Report(skill=str(path))
+        text = path.read_text(encoding="utf-8")
+        match = HACI_MARKER.search(text)
+        if pinned is None:
+            report.error(f"{HACI_PIN_SOURCE} pins no {HACI_MARKETPLACE} tag — remove the file or pin the marketplace")
+        elif match is None:
+            report.error("no haci-vendor marker — the file is written by script/haci-vendor, not by hand")
+        elif match.group(1) != pinned and not re.fullmatch(rf"{re.escape(pinned)}\.\d+\.\d+", match.group(1)):
+            report.error(f"copied from {match.group(1)}, but {pinned} is pinned — run script/haci-vendor")
+        elif hashlib.sha256(text[match.end() :].lstrip("\n").encode("utf-8")).hexdigest()[:16] != match.group(2):
+            report.error("the text below the marker was edited — run script/haci-vendor instead of editing it")
         reports.append(report)
     return reports
 
@@ -381,7 +477,12 @@ def main() -> int:
 
     reports = [check_skill(d) for d in skill_dirs]
     instruction_reports = check_instruction_paths()
-    pointer_reports = [*check_pointer_links(), *check_catalogue(skill_dirs)]
+    pointer_reports = [
+        *check_pointer_links(),
+        *check_catalogue(skill_dirs),
+        *check_project_instructions_routed(),
+        *check_vendored_rules(),
+    ]
     marker_reports = [*check_blueprint_only_markers(), check_repo_role_markers()]
 
     for report in reports:

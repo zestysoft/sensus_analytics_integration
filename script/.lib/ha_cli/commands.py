@@ -9,11 +9,10 @@ integration. `--all` widens them to the whole instance.
 """
 
 import json
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .client import EXIT_UNREACHABLE, HaError
-from .instance import run_state
+from .client import EXIT_UNREACHABLE, TOKEN_FILE, HaError
+from .instance import CONFIG_DIR, develop_run, run_state
 from .output import emit_json, emit_pairs, emit_table
 
 if TYPE_CHECKING:
@@ -21,20 +20,32 @@ if TYPE_CHECKING:
 
     from .client import HaClient
 
-META_FILE = Path("config/.storage/dev_access_token.json")
+META_FILE = CONFIG_DIR / ".storage" / "dev_access_token.json"
 
+ENTRY = "/api/config/config_entries/entry"
 LOG_LEVELS = ("debug", "info", "warning", "error", "critical")
+
+
+def report_change(args: argparse.Namespace, result: dict[str, Any], done: str) -> int:
+    """Print the outcome of a change, including that a restart is still owed."""
+    if args.json:
+        emit_json(result)
+    elif result.get("require_restart"):
+        print(f"{done}, but Home Assistant needs a restart to finish")
+    else:
+        print(done)
+    return 0
 
 
 async def our_entries(client: HaClient, domain: str) -> list[dict[str, Any]]:
     """Return the config entries belonging to this integration."""
-    return await client.rest("GET", "/api/config/config_entries/entry", params={"domain": domain})
+    return await client.rest("GET", ENTRY, params={"domain": domain})
 
 
 async def resolve_entry(client: HaClient, domain: str, entry_id: str | None) -> dict[str, Any]:
     """Return one config entry, defaulting to this integration's only one."""
-    if entry_id:
-        entries = await client.rest("GET", "/api/config/config_entries/entry")
+    if entry_id is not None:
+        entries = await client.rest("GET", ENTRY)
         for entry in entries:
             if entry["entry_id"] == entry_id:
                 return entry
@@ -42,7 +53,7 @@ async def resolve_entry(client: HaClient, domain: str, entry_id: str | None) -> 
 
     entries = await our_entries(client, domain)
     if not entries:
-        raise HaError(f"{domain} has no config entry — add the integration in the UI first")
+        raise HaError(f"{domain} has no config entry — add one with `script/ha flow start`")
     if len(entries) > 1:
         listed = ", ".join(f"{entry['title']} ({entry['entry_id']})" for entry in entries)
         raise HaError(f"{domain} has several config entries, pass one explicitly: {listed}")
@@ -81,14 +92,19 @@ async def cmd_status(client: HaClient, args: argparse.Namespace) -> int:
             print(verdict)
         return EXIT_UNREACHABLE
 
+    run = develop_run() if local.running else {}
     if args.json:
-        emit_json({"config": config, "core": core, "local_lock_held": local.running, "uptime": local.uptime})
+        emit_json(
+            {"config": config, "core": core, "local_lock_held": local.running, "uptime": local.uptime, "run": run}
+        )
         return 0
     emit_pairs(
         {
             "url": client.url,
             "state": core.get("state"),
             "version": config.get("version"),
+            "environment": run.get("slot") or "-",
+            "started_by": run.get("started_by") or "-",
             "location": config.get("location_name"),
             "config_dir": config.get("config_dir"),
             "started": local.started.isoformat(timespec="seconds") if local.started else "-",
@@ -177,13 +193,13 @@ async def cmd_devices(client: HaClient, args: argparse.Namespace) -> int:
     devices = await client.ws("config/device_registry/list")
     if not args.all:
         entry_ids = {entry["entry_id"] for entry in await our_entries(client, args.domain)}
-        devices = [device for device in devices if entry_ids.intersection(device.get("config_entries", []))]
+        devices = [device for device in devices if device.get("config_entry_id") in entry_ids]
     if args.json:
         emit_json(devices)
         return 0
     emit_table(
         devices,
-        ["id", "name", "manufacturer", "model", "sw_version", "via_device_id", "disabled_by"],
+        ["id", "name", "manufacturer", "model", "sw_version", "via_device_id", "parent_device_id", "disabled_by"],
         empty=f"no devices for {args.domain}",
     )
     return 0
@@ -191,18 +207,14 @@ async def cmd_devices(client: HaClient, args: argparse.Namespace) -> int:
 
 async def cmd_entries(client: HaClient, args: argparse.Namespace) -> int:
     """Show config entry state — the first thing to check on a setup failure."""
-    entries = (
-        await client.rest("GET", "/api/config/config_entries/entry")
-        if args.all
-        else await our_entries(client, args.domain)
-    )
+    entries = await client.rest("GET", ENTRY) if args.all else await our_entries(client, args.domain)
     if args.json:
         emit_json(entries)
         return 0
     emit_table(
         entries,
         ["entry_id", "title", "domain", "state", "reason", "source", "disabled_by"],
-        empty=f"{args.domain} has no config entry — add the integration in the UI first",
+        empty=f"{args.domain} has no config entry — add one with `script/ha flow start`",
     )
     return 0
 
@@ -210,15 +222,8 @@ async def cmd_entries(client: HaClient, args: argparse.Namespace) -> int:
 async def cmd_reload(client: HaClient, args: argparse.Namespace) -> int:
     """Reload a config entry — cheaper than restarting the whole instance."""
     entry = await resolve_entry(client, args.domain, args.entry_id)
-    result = await client.rest("POST", f"/api/config/config_entries/entry/{entry['entry_id']}/reload")
-    if args.json:
-        emit_json(result)
-        return 0
-    if result.get("require_restart"):
-        print(f"reloaded {entry['title']}, but Home Assistant needs a restart to finish")
-    else:
-        print(f"reloaded {entry['title']}")
-    return 0
+    result = await client.rest("POST", f"{ENTRY}/{entry['entry_id']}/reload")
+    return report_change(args, result, f"reloaded {entry['title']}")
 
 
 async def cmd_diagnostics(client: HaClient, args: argparse.Namespace) -> int:
@@ -421,5 +426,5 @@ async def cmd_token(client: HaClient, args: argparse.Namespace) -> int:
     del client, args
     if not META_FILE.is_file():
         raise HaError("no development token — run ./script/develop")
-    emit_pairs(json.loads(META_FILE.read_text(encoding="utf-8")) | {"token_file": "config/.storage/dev_access_token"})
+    emit_pairs(json.loads(META_FILE.read_text(encoding="utf-8")) | {"token_file": str(TOKEN_FILE)})
     return 0

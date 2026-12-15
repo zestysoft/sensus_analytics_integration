@@ -20,14 +20,15 @@ the answer instead — most files here are template-managed and an edit is rever
 ## Formatting Standards
 
 - **4 spaces** for indentation (never tabs)
-- `#!/bin/bash` shebang on the first line
+- `#!/usr/bin/env bash` shebang on the first line — the scripts need bash 4.4 or newer, which `script/.lib/output.sh`
+  checks, and macOS ships 3.2 at `/bin/bash`
 - `set -euo pipefail` after the shebang for strict error handling
 - End files with a single newline
 
 ## Script Structure
 
 ```bash
-#!/bin/bash
+#!/usr/bin/env bash
 
 # script/name: One-line description
 #
@@ -53,6 +54,10 @@ source "$SCRIPT_DIR/.lib/output.sh"
 - Quote all variable references: `"$var"` not `$var`
 - Use `[[ ]]` for conditionals, not `[ ]`
 - Use `$()` for command substitution, not backticks
+- **Never wait for an answer an agent cannot give.** A confirmation sits behind a `--yes` flag and stops with a
+  message when stdin is not a terminal (`[[ -t 0 ]]`); call `sudo -n`, `apt-get -y` with
+  `DEBIAN_FRONTEND=noninteractive`, and each tool's own non-interactive flag (`mise install --yes`, `npm ci`)
+- No `command` prefix in a script: aliases do not expand in a script run as a file
 
 ## ShellCheck Suppressions
 
