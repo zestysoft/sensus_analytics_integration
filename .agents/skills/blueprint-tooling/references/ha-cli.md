@@ -2,10 +2,10 @@
 
 Reads and controls the Home Assistant instance started by `script/develop`. It exists so debugging does not depend on
 reading a log file and asking a human to click through the UI: entity states, config entry status, diagnostics, the
-error log, service actions, and config flows are all reachable directly.
+error log, service actions, config flows, and config entry management are all reachable directly.
 
 The debugging procedure that uses these commands is
-[`ha-coordinator-debug`](../../ha-coordinator-debug/SKILL.md). This file is the command reference.
+`haci-coordinator-debug`. This file is the command reference.
 
 ## Authentication
 
@@ -16,22 +16,25 @@ every start, so there is nothing to set up and nothing to paste.
 `script/ha` reads that file itself. **The token never appears in a command line, in output, or in an agent's context** —
 `script/ha token` prints metadata only.
 
-| Situation                             | What happens                                                                    |
-| ------------------------------------- | ------------------------------------------------------------------------------- |
-| Instance not onboarded yet            | No token. Complete onboarding in the browser, then restart Home Assistant once. |
-| Just after `script/setup/reset`       | Same — the token appears on the **second** `script/develop`.                    |
-| Token expired or revoked              | `script/ha token --rotate` with Home Assistant **stopped**.                     |
-| You do not want a token in this clone | `export HA_DEV_TOKEN=0` in `script/hooks/develop.pre.sh`.                       |
+| Situation                             | What happens                                                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Instance not onboarded yet            | Only with `HA_DEV_USER=0`, which creates no `dev` owner: complete onboarding in the browser, then restart Home Assistant once. |
+| Just after `script/setup/reset`       | The `dev` owner is created again, so the token is there on the first `script/develop`; with `HA_DEV_USER=0`, on the second.    |
+| Token expired or revoked              | `script/ha token --rotate` with Home Assistant **stopped**.                                                                    |
+| You do not want a token in this clone | `export HA_DEV_TOKEN=0` in `script/hooks/develop.pre.sh`.                                                                      |
 
 ## Global options
 
-| Option / variable  | Default                 | Effect                                                      |
-| ------------------ | ----------------------- | ----------------------------------------------------------- |
-| `--json`           | off                     | raw JSON instead of a table — pipe it into `jq`             |
-| `--all`            | off                     | widen a listing from this integration to the whole instance |
-| `--timeout N`      | `10`                    | request timeout in seconds                                  |
-| `--url` / `HA_URL` | `http://127.0.0.1:8123` | target another instance                                     |
-| `HA_TOKEN`         | the seeded token file   | authenticate as someone else                                |
+| Option / variable  | Default                              | Effect                                                      |
+| ------------------ | ------------------------------------ | ----------------------------------------------------------- |
+| `--json`           | off                                  | raw JSON instead of a table — pipe it into `jq`             |
+| `--all`            | off                                  | widen a listing from this integration to the whole instance |
+| `--timeout N`      | `10`                                 | request timeout in seconds                                  |
+| `--url` / `HA_URL` | see below                            | target another instance                                     |
+| `HA_TOKEN`         | the seeded token file, loopback only | authenticate as someone else                                |
+
+Without `--url` or `HA_URL`, the instance is `127.0.0.1` on the port `script/develop` recorded in
+`.local/ha-develop.json`, else on 8123.
 
 **Listings are scoped to this repository's integration by default.** The domain comes from `manifest.json`, so nothing
 has to be passed.
@@ -51,7 +54,7 @@ replaced with `**REDACTED**` wherever they appear as keys.
 ## Inspecting
 
 ```bash
-script/ha status                       # up? since when? which version, which config dir
+script/ha status                       # up? since when? which version, environment and config dir, who started it
 script/ha entries                      # config entry state and failure reason
 script/ha states                       # every entity of this integration
 script/ha states sensor.<id>           # one entity in full, attributes included
@@ -65,6 +68,8 @@ script/ha setup-info                   # setup timing and the manifest
 `config/.ha_run.lock`. That matters because the instance is shared: an `uptime` of seconds when you left it running for
 an hour means the developer restarted it. Use this instead of `ps` or `pgrep` — the lock file stays behind after a
 shutdown with a stale PID, so its mere presence proves nothing, and only the lock is authoritative.
+`environment` and `started_by` come from what `script/develop` recorded when it started the instance: which Home
+Assistant environment (`script/ha-env`) it runs, and whether the developer or an agent started it.
 
 When it is not reachable, `status` still distinguishes the two cases: nothing running at all, or a local instance
 holding the lock but not answering yet because it is still starting.
@@ -73,7 +78,7 @@ holding the lock but not answering yet because it is still starting.
 would show, without opening it.
 
 `script/ha entities` is how to check unique IDs before and after a change — see
-[`ha-breaking-changes`](../../ha-breaking-changes/SKILL.md).
+`haci-breaking-changes`.
 
 ## Diagnostics
 
@@ -135,19 +140,42 @@ script/ha template '{{ integration_entities("<domain>") | count }}'
 re-import Python.** After editing any `.py` file, restart:
 
 ```bash
-pkill -f "hass --config" && ./script/develop
+./script/develop    # stops this checkout's instance first
 ```
 
 There is deliberately no `script/ha restart`: `script/develop` runs Home Assistant in the foreground with no
 supervisor, so a restart request would simply stop it.
 
-## Config, options, and reconfigure flows
+## Managing config entries and subentries
+
+```bash
+script/ha flow start                              # create an entry: see the flows below
+script/ha disable [<entry_id>]                    # unload it and keep its configuration
+script/ha enable [<entry_id>]
+script/ha delete [<entry_id>]                     # remove it with its devices and entities
+script/ha subentries list [<entry_id>]
+script/ha subentries delete <subentry_id> [--entry <entry_id>]
+```
+
+Without an id, the target is this integration's only entry. `delete`, `disable`, `enable`, `subentries delete` and
+`flow subentry` refuse an entry of another integration until `--domain` names it, before the command:
+`script/ha --domain <domain> disable <entry_id>`.
+
+**`delete` and `subentries delete` run without further ado only against this checkout's development instance**, which
+they recognise by two things, not by its URL: it was reached with this checkout's development token, and it reports the
+config directory the command runs against. Any other target, such as a real installation behind `HA_URL`, is refused
+unless `--real-instance` is passed. Nothing prompts, and nothing can be
+restored. `disable` is the reversible way to take an entry out.
+
+## Config, options, reconfigure, and subentry flows
 
 ```bash
 script/ha flow handlers                           # does this integration offer a config flow at all
 script/ha flow start                              # begin setup
 script/ha flow start --reconfigure                # reconfigure the existing entry
 script/ha flow options                            # open the options flow
+script/ha flow subentry [<type>] [--entry <id>]   # add a subentry
+script/ha flow subentry --reconfigure <subentry_id>
 script/ha flow show <flow_id>                     # current step of a running flow
 script/ha flow step <flow_id> key=value ...       # submit
 script/ha flow abort <flow_id>
@@ -162,7 +190,8 @@ Two behaviours worth knowing:
 - **Fields you do not pass fall back to the step's own defaults**, because Home Assistant validates a step against its
   whole schema and would otherwise reject every field you left out. Pass `--exact` to submit only what you typed.
   A required field with no default must still be given.
-- **A flow id is enough** — config flows and options flows live at different endpoints, and the right one is detected.
+- **A flow id is enough** — config, options, and subentry flows live at different endpoints, and the right one is
+  detected.
 
 Reauth and reconfigure finish by aborting with a reason ending in `_successful`; that counts as success and exits `0`.
 
@@ -194,8 +223,8 @@ sequence, and the full surrounding context of a traceback. Use `config/home-assi
 `config/home-assistant.log.1` for the previous run.
 
 **Never edit `config/.storage/` while Home Assistant is running** — it rewrites each store wholesale from memory on its
-next save, so the edit disappears without a message. The decision table and the per-store save delays are in
-[`ha-coordinator-debug`](../../ha-coordinator-debug/SKILL.md).
+next save, so the edit disappears without a message. The decision table is in
+[`blueprint-dev-instance`](../../blueprint-dev-instance/SKILL.md), the per-store save delays in `haci-coordinator-debug`.
 
 ## Targeting another instance
 
@@ -205,3 +234,7 @@ HA_URL=http://192.168.1.10:8123 HA_TOKEN=<token> script/ha entries --all
 
 Useful for reproducing against a real installation. Everything is scoped by `--domain` rather than by the local
 checkout, so `--domain <other>` inspects another integration entirely.
+
+The seeded development token is sent only to `127.0.0.1`, `localhost` and `::1`. Any other host needs `HA_TOKEN`,
+including this machine's LAN address and a Codespaces forwarded `*.app.github.dev` URL; without it the command exits
+`3`. Inside the dev container or a Codespace, the default URL already reaches the instance.
