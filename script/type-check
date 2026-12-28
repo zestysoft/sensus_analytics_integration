@@ -1,9 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # script/type-check: Run type checking tools
 #
-# Runs Pyright against the integration and synchronized Python tooling. Uses
-# 'basic' type checking mode.
+# Runs Pyright against the integration, synchronized Python tooling, and project
+# hooks. Uses 'basic' type checking mode.
 #
 # Usage:
 #   ./script/type-check
@@ -20,8 +20,11 @@ cd "$SCRIPT_DIR/.."
 source "$SCRIPT_DIR/.lib/output.sh"
 # shellcheck source=script/.lib/integration.sh
 source "$SCRIPT_DIR/.lib/integration.sh"
+# shellcheck source=script/.lib/ha_envs.sh
+source "$SCRIPT_DIR/.lib/ha_envs.sh"
 
 activate_venv
+ha_envs_require_minimum
 
 run_hook "type-check" "pre"
 
@@ -33,12 +36,12 @@ if ! command -v pyright >/dev/null 2>&1; then
 fi
 
 PYRIGHT_PATHS=("$INTEGRATION_PATH")
-if [[ -f script/.lib/architecture_check.py ]]; then
-    PYRIGHT_PATHS+=(script/.lib/architecture_check.py)
-fi
-if [[ -d script/tests ]]; then
-    PYRIGHT_PATHS+=(script/tests/)
-fi
+PYRIGHT_PATHS+=(script/.lib/)
+for dir in script/tests script/hooks; do
+    if [[ -d $dir ]]; then
+        PYRIGHT_PATHS+=("$dir/")
+    fi
+done
 
 pyright "${PYRIGHT_PATHS[@]}"
 
